@@ -29,6 +29,7 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.constexpr_utils import tuple_at
 
 logger = logging.getLogger(__name__)
 
@@ -482,15 +483,15 @@ def repeat_backward_kernel(
         replica_remainder = replica
         input_remainder = input_index
         grad_offset = tl.zeros([BLOCK_SIZE], tl.int64)
-        for axis in tl.static_range(len(INPUT_SHAPE.value) - 1, -1, -1):
-            input_coordinate = input_remainder % INPUT_SHAPE.value[axis]
-            input_remainder //= INPUT_SHAPE.value[axis]
-            replica_coordinate = replica_remainder % REPEATS.value[axis]
-            replica_remainder //= REPEATS.value[axis]
+        for axis in tl.static_range(len(INPUT_SHAPE) - 1, -1, -1):
+            input_coordinate = input_remainder % tuple_at(INPUT_SHAPE, axis)
+            input_remainder //= tuple_at(INPUT_SHAPE, axis)
+            replica_coordinate = replica_remainder % tuple_at(REPEATS, axis)
+            replica_remainder //= tuple_at(REPEATS, axis)
             output_coordinate = (
-                replica_coordinate * INPUT_SHAPE.value[axis] + input_coordinate
+                replica_coordinate * tuple_at(INPUT_SHAPE, axis) + input_coordinate
             )
-            grad_offset += output_coordinate * GRAD_STRIDES.value[axis]
+            grad_offset += output_coordinate * tuple_at(GRAD_STRIDES, axis)
         parts += tl.load(grad + grad_offset, mask=input_mask, other=0.0).to(
             accumulation_dtype
         )
