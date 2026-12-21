@@ -32,7 +32,62 @@ def reciprocal_func(x):
     return 1.0 / x.to(tl.float32)
 
 
+@pointwise_dynamic(
+    is_tensor=[True, True],
+    num_outputs=2,
+    promotion_methods=[(0, 1, "DEFAULT"), (0, 1, "DEFAULT")],
+)
+@triton.jit
+def reciprocal_complex_func(ar, ai):
+    # Smith's method: the ratio of the two components is at most 1, so a component
+    # too large to be squared does not overflow on the way to a tiny result.
+    compute: tl.constexpr = tl.float64 if ar.dtype == tl.float64 else tl.float32
+    a = ar.to(compute)
+    b = ai.to(compute)
+    by_real = tl.abs(a) >= tl.abs(b)
+    ratio = tl.where(by_real, b / a, a / b)
+    denominator = tl.where(by_real, a + b * ratio, b + a * ratio)
+    return (
+        tl.where(by_real, 1.0, ratio) / denominator,
+        tl.where(by_real, -ratio, -1.0) / denominator,
+    )
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, True, True],
+    num_outputs=2,
+    promotion_methods=[(0, 1, 2, 3, "DEFAULT"), (0, 1, 2, 3, "DEFAULT")],
+)
+@triton.jit
+def reciprocal_complex_backward_func(gr, gi, rr, ri):
+    # The derivative of 1 / z is reached through its conjugate: -grad * conj(result) squared.
+    compute: tl.constexpr = tl.float64 if gr.dtype == tl.float64 else tl.float32
+    g_real = -gr.to(compute)
+    g_imag = -gi.to(compute)
+    conj_real = rr.to(compute)
+    conj_imag = -ri.to(compute)
+    t_real = g_real * conj_real - g_imag * conj_imag
+    t_imag = g_real * conj_imag + g_imag * conj_real
+    return (
+        t_real * conj_real - t_imag * conj_imag,
+        t_real * conj_imag + t_imag * conj_real,
+    )
+
+
+def _reciprocal_complex_planes(source, out):
+    """Write the reciprocal of the complex tensor ``source`` into ``out``, both through their planes."""
+    read = torch.view_as_real(source)
+    write = torch.view_as_real(out)
+    reciprocal_complex_func(
+        read[..., 0], read[..., 1], out0=write[..., 0], out1=write[..., 1]
+    )
+
+
 def _reciprocal_impl(A):
+    if A.is_complex():
+        out = torch.empty_like(A)
+        _reciprocal_complex_planes(A, out)
+        return out
     return reciprocal_func(A)
 
 
@@ -99,6 +154,20 @@ def reciprocal_backward(grad_output: torch.Tensor, result: torch.Tensor):
     if n_elements == 0:
         return grad_input
 
+    if grad_output.is_complex():
+        grad = torch.view_as_real(grad_output)
+        saved = torch.view_as_real(result)
+        write = torch.view_as_real(grad_input)
+        reciprocal_complex_backward_func(
+            grad[..., 0],
+            grad[..., 1],
+            saved[..., 0],
+            saved[..., 1],
+            out0=write[..., 0],
+            out1=write[..., 1],
+        )
+        return grad_input
+
     # Small pointwise inputs are launch-latency bound; a 256-element one-warp
     # tile exposes more programs, while large tensors use a 1024-element tile.
     if n_elements <= 8192:
@@ -141,16 +210,14 @@ class ReciprocalFunction(torch.autograd.Function):
 
 def reciprocal(A):
     logger.debug("GEMS RECIPROCAL")
-    if (
-        isinstance(A, torch.Tensor)
-        and A.requires_grad
-        and torch.is_grad_enabled()
-        and not A.is_complex()
-    ):
+    if isinstance(A, torch.Tensor) and A.requires_grad and torch.is_grad_enabled():
         return ReciprocalFunction.apply(A)
     return _reciprocal_impl(A)
 
 
 def reciprocal_(A):
     logger.debug("GEMS RECIPROCAL_")
+    if A.is_complex():
+        _reciprocal_complex_planes(A, A)
+        return A
     return reciprocal_func(A, out0=A)
