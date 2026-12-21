@@ -29,7 +29,10 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def reciprocal_func(x):
-    return 1.0 / x.to(tl.float32)
+    # A float64 tensor is divided in float64, as ATen does. ``number / tensor`` of
+    # PyTorch goes through this kernel.
+    compute: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    return 1.0 / x.to(compute)
 
 
 @pointwise_dynamic(
