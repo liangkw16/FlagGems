@@ -24,6 +24,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._linalg_solve_ex import (
+    _check_solve_ex_args,
+    _is_vector_rhs,
+    _linalg_solve_ex,
+)
 from flag_gems.utils import libentry
 
 try:
@@ -137,22 +142,16 @@ def linalg_solve_kernel(
                 lu_base + k * lu_row_stride + a_cols, mask=a_col_mask, other=0.0
             )
             lup_row = tl.load(
-                lu_base + pivot_row * lu_row_stride + a_cols,
-                mask=a_col_mask,
-                other=0.0,
+                lu_base + pivot_row * lu_row_stride + a_cols, mask=a_col_mask, other=0.0
             )
             tl.store(lu_base + k * lu_row_stride + a_cols, lup_row, mask=a_col_mask)
             tl.store(
-                lu_base + pivot_row * lu_row_stride + a_cols,
-                luk_row,
-                mask=a_col_mask,
+                lu_base + pivot_row * lu_row_stride + a_cols, luk_row, mask=a_col_mask
             )
             # Swap X rows
             xk = tl.load(x_base + k * x_row_stride + b_cols, mask=b_col_mask, other=0.0)
             xp = tl.load(
-                x_base + pivot_row * x_row_stride + b_cols,
-                mask=b_col_mask,
-                other=0.0,
+                x_base + pivot_row * x_row_stride + b_cols, mask=b_col_mask, other=0.0
             )
             tl.store(x_base + k * x_row_stride + b_cols, xp, mask=b_col_mask)
             tl.store(x_base + pivot_row * x_row_stride + b_cols, xk, mask=b_col_mask)
@@ -226,11 +225,23 @@ def linalg_solve(A, B, *, left=True):
     logger.debug("GEMS LINALG_SOLVE")
 
     if not left:
-        raise NotImplementedError("right=True (XA = B) is not yet supported")
-    assert A.dtype in (
-        torch.float32,
-        torch.float64,
-    ), f"linalg_solve requires float32/float64, got {A.dtype}"
+        # XA = B is A^T X^T = B^T, an equation of the first kind, solved by the
+        # kernel of that equation: the right-hand kernel of ``_linalg_solve_ex``
+        # gives wrong values on Ascend for fewer than eight right-hand sides.
+        _, B_mat = _check_solve_ex_args(A, B, left)
+        return _linalg_solve_ex(
+            A.mT.contiguous(), B_mat.mT.contiguous(), check_errors=False
+        )[0].mT.contiguous()
+    if (
+        A.dtype not in (torch.float32, torch.float64)
+        or _is_vector_rhs(A, B)
+        or (torch.is_grad_enabled() and (A.requires_grad or B.requires_grad))
+    ):
+        # ``_linalg_solve_ex`` is the primitive the autograd formula of
+        # ``torch.linalg.solve`` goes through: it takes a vector B, it keeps the
+        # gradient, and a complex system goes to the native kernels of the
+        # device that it captured at import.
+        return _linalg_solve_ex(A, B, check_errors=False)[0]
     if A.ndim < 2 or B.ndim < 2:
         raise ValueError("A and B must be at least 2D")
     if A.shape[-1] != A.shape[-2]:

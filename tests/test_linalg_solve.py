@@ -74,3 +74,148 @@ def test_linalg_solve_batched(batch_shape, n, k, dtype):
     res_out = torch.linalg.solve(A, B)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+# ---------------------------------------------------------------------------
+# The calls the kernel of ``linalg_solve`` does not take -- a vector on the
+# right-hand side, another dtype -- and every call that needs a gradient go
+# through ``_linalg_solve_ex``, as the native kernel does. XA = B is solved
+# as its transpose, A^T X^T = B^T.
+# ---------------------------------------------------------------------------
+
+LINALG_SOLVE_FALLBACK_DTYPES = [
+    pytest.param(torch.float32, id="float32"),
+    pytest.param(torch.float64, marks=utils._SKIP_FP64, id="float64"),
+    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX, id="complex64"),
+]
+
+
+def _random(shape, dtype):
+    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    if not dtype.is_complex:
+        return real.to(dtype)
+    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return torch.complex(real, imag).to(dtype)
+
+
+def _system(shape_a, shape_b, dtype):
+    """A well-conditioned A of the given shape, and a right-hand side B."""
+    a = _random(shape_a, dtype)
+    n = shape_a[-1]
+    eye = torch.eye(n, dtype=dtype, device=flag_gems.device)
+    return a @ a.mH + n * eye, _random(shape_b, dtype)
+
+
+@pytest.fixture
+def registered_solve():
+    """``aten::linalg_solve`` answered by FlagGems."""
+    library = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=library, include=["linalg_solve"])
+        yield
+    finally:
+        library._destroy()
+        flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.linalg_solve
+@pytest.mark.parametrize("dtype", LINALG_SOLVE_FALLBACK_DTYPES)
+@pytest.mark.parametrize(
+    "shape_a, shape_b", [((8, 8), (8,)), ((3, 8, 8), (3, 8)), ((3, 8, 8), (8,))]
+)
+def test_linalg_solve_vector(shape_a, shape_b, dtype):
+    torch.manual_seed(20261229)
+    A, B = _system(shape_a, shape_b, dtype)
+    ref_out = torch.linalg.solve(
+        utils.to_reference(A, True), utils.to_reference(B, True)
+    )
+    res_out = flag_gems.linalg_solve(A, B)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.linalg_solve
+@pytest.mark.parametrize("dtype", LINALG_SOLVE_FALLBACK_DTYPES)
+@pytest.mark.parametrize("shape_a, shape_b", [((8, 8), (3, 8)), ((3, 8, 8), (3, 3, 8))])
+def test_linalg_solve_left_false(shape_a, shape_b, dtype):
+    torch.manual_seed(20261230)
+    A, B = _system(shape_a, shape_b, dtype)
+    ref_out = torch.linalg.solve(
+        utils.to_reference(A, True), utils.to_reference(B, True), left=False
+    )
+    res_out = flag_gems.linalg_solve(A, B, left=False)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+def _solve_gradients(a, b, left, call):
+    x = call(a, b, left=left)
+    assert x.grad_fn is not None, "the solution carries no gradient"
+    # Drawn on the host: the reference and FlagGems may sit on other devices,
+    # whose generators give other numbers for one seed.
+    weight = (
+        torch.rand(x.shape, generator=torch.Generator().manual_seed(20261232)) + 0.5
+    ).to(x.device)
+    gradients = torch.autograd.grad((x.abs() ** 2 * weight).sum(), (a, b))
+    return tuple(grad.detach() for grad in gradients)
+
+
+# (left, shape of B): AX = B for a matrix and for a vector, and XA = B.
+SOLVE_GRADIENT_CASES = [(True, (8, 3)), (True, (8,)), (False, (3, 8))]
+
+
+# A complex system goes to the kernels of the device, which give no gradient.
+LINALG_SOLVE_GRADIENT_DTYPES = [
+    pytest.param(torch.float32, id="float32"),
+    pytest.param(torch.float64, marks=utils._SKIP_FP64, id="float64"),
+]
+
+
+@pytest.mark.linalg_solve
+@pytest.mark.parametrize("dtype", LINALG_SOLVE_GRADIENT_DTYPES)
+@pytest.mark.parametrize("left, shape_b", SOLVE_GRADIENT_CASES)
+def test_linalg_solve_gradient(left, shape_b, dtype):
+    """The gradients for A and B through FlagGems, against the ones of ATen on the reference."""
+    torch.manual_seed(20261231)
+    A, B = _system((8, 8), shape_b, dtype)
+    ref_a = utils.to_reference(A, True).requires_grad_(True)
+    ref_b = utils.to_reference(B, True).requires_grad_(True)
+    res_a = A.detach().clone().requires_grad_(True)
+    res_b = B.detach().clone().requires_grad_(True)
+
+    ref_grads = _solve_gradients(ref_a, ref_b, left, torch.linalg.solve)
+    res_grads = _solve_gradients(res_a, res_b, left, flag_gems.linalg_solve)
+
+    bound = 1e-9 if dtype == torch.float64 else 1e-3
+    for got, expected in zip(res_grads, ref_grads):
+        got = utils.to_reference(got, True).double()
+        expected = expected.double()
+        relative = float((got - expected).norm() / expected.norm())
+        assert (
+            relative < bound
+        ), f"relative error of a gradient {relative:.3e} exceeds {bound:.0e}"
+
+
+@pytest.mark.linalg_solve
+def test_linalg_solve_registered_keeps_gradient(registered_solve):
+    """Through the registered operator too: it gave no gradient before."""
+    torch.manual_seed(20270101)
+    A, B = _system((8, 8), (8, 3), torch.float32)
+    ref_a = utils.to_reference(A, True).requires_grad_(True)
+    ref_b = utils.to_reference(B, True).requires_grad_(True)
+    res_a = A.detach().clone().requires_grad_(True)
+    res_b = B.detach().clone().requires_grad_(True)
+
+    call = lambda a, b, left: torch.linalg.solve(a, b, left=left)  # noqa: E731
+    ref_grads = _solve_gradients(ref_a, ref_b, True, call)
+    res_grads = _solve_gradients(res_a, res_b, True, call)
+
+    for got, expected in zip(res_grads, ref_grads):
+        got = utils.to_reference(got, True).double()
+        relative = float((got - expected.double()).norm() / expected.double().norm())
+        assert (
+            relative < 1e-3
+        ), f"relative error of a gradient {relative:.3e} exceeds 1e-3"
