@@ -818,6 +818,92 @@ def test_kernel_arg_apply_default():
         _ = softmax_inner_kernel_arg_apply_default(x, dim=2)
 
 
+@libentry()
+@triton.jit
+def _scale_to_kernel(
+    x_ptr, out_ptr, n, compute_dtype: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    value = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(compute_dtype)
+    tl.store(out_ptr + offsets, value * 2, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _zero_fill_kernel(out_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(out_ptr + offsets, 0.0, mask=offsets < n)
+
+
+def _scale_to_factory():
+    kernel = libentry()(_scale_to_kernel.jit_function)
+
+    def scale_to(x, compute_dtype=tl.float32):
+        out = torch.empty_like(x)
+        n = x.numel()
+        kernel[(triton.cdiv(n, 256),)](
+            x, out, n, compute_dtype=compute_dtype, BLOCK=256
+        )
+        return out
+
+    return kernel, scale_to
+
+
+def _zero_fill_empty_like(x):
+    out = torch.empty_like(x)
+    n = x.numel()
+    _zero_fill_kernel[(triton.cdiv(n, 256),)](out, n, BLOCK=256)
+    return out
+
+
+requires_torch_compile = pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="torch.compile is exercised with Inductor on NVIDIA",
+)
+
+
+@requires_torch_compile
+@pytest.mark.parametrize("cache", ["cold", "warm"])
+@pytest.mark.parametrize("compute_dtype", [tl.float32, tl.float64])
+def test_libentry_triton_dtype_constexpr_under_torch_compile(cache, compute_dtype):
+    # A Triton dtype keyword is part of the entry key, which Dynamo cannot guard.
+    kernel, scale_to = _scale_to_factory()
+    x = torch.randn(1000, device=flag_gems.device)
+    if cache == "warm":
+        scale_to(x, compute_dtype=compute_dtype)
+
+    out = torch.compile(scale_to)(x, compute_dtype=compute_dtype)
+
+    torch.testing.assert_close(out, scale_to(x, compute_dtype=compute_dtype))
+    for device_cache in kernel.kernel_cache:
+        assert all(entry[0] is not None for entry in device_cache.values())
+
+
+@requires_torch_compile
+@pytest.mark.parametrize("shape", [(4, 16), (16, 4), (0, 3)])
+def test_libentry_launch_writes_output_allocated_under_torch_compile(shape):
+    # Inductor allocates the output; a launch dropped from the graph leaves it uninitialized.
+    x = (
+        torch.full((4, 16), 7.0, device=flag_gems.device).t()
+        if shape == (16, 4)
+        else torch.empty(shape, device=flag_gems.device)
+    )
+    expected = torch.zeros(shape, dtype=torch.float32)
+    compiled = torch.compile(_zero_fill_empty_like)
+    for _ in range(3):
+        # Hand the allocator a dirty block of the output's size first.
+        scratch = torch.full((max(x.numel(), 1),), 7.0, device=flag_gems.device)
+        del scratch
+
+        out = compiled(x)
+
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        del out
+
+
 class TaskThread(threading.Thread):
     def __init__(self, func, args):
         threading.Thread.__init__(self)

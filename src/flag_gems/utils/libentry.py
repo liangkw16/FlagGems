@@ -46,6 +46,7 @@ from typing import (
     overload,
 )
 
+import torch
 import triton
 
 try:
@@ -2002,6 +2003,8 @@ class LibEntry(triton.KernelInterface):
             self._flagtune_state = None
             self._lock_pid = pid
 
+    # torch.compile must not trace the launch: a traced first run caches None as the kernel.
+    @torch.compiler.disable
     def run(self, *args, **kwargs):
         self._ensure_process_lock()
         if self._cache_binding:
