@@ -820,14 +820,14 @@ def test_kernel_arg_apply_default():
 
 @libentry()
 @triton.jit
-def _scale_to_kernel(
+def _increment_rounding_kernel(
     x_ptr, out_ptr, n, compute_dtype: tl.constexpr, BLOCK: tl.constexpr
 ):
     pid = tl.program_id(0)
     offsets = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n
     value = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(compute_dtype)
-    tl.store(out_ptr + offsets, value * 2, mask=mask)
+    tl.store(out_ptr + offsets, (value + 1) - value, mask=mask)
 
 
 @libentry()
@@ -838,10 +838,10 @@ def _zero_fill_kernel(out_ptr, n, BLOCK: tl.constexpr):
     tl.store(out_ptr + offsets, 0.0, mask=offsets < n)
 
 
-def _scale_to_factory():
-    kernel = libentry()(_scale_to_kernel.jit_function)
+def _increment_rounding_factory():
+    kernel = libentry()(_increment_rounding_kernel.jit_function)
 
-    def scale_to(x, compute_dtype=tl.float32):
+    def increment_rounding(x, compute_dtype=tl.float32):
         out = torch.empty_like(x)
         n = x.numel()
         kernel[(triton.cdiv(n, 256),)](
@@ -849,7 +849,7 @@ def _scale_to_factory():
         )
         return out
 
-    return kernel, scale_to
+    return kernel, increment_rounding
 
 
 def _zero_fill_empty_like(x):
@@ -869,17 +869,26 @@ requires_torch_compile = pytest.mark.skipif(
 @pytest.mark.parametrize("cache", ["cold", "warm"])
 @pytest.mark.parametrize("compute_dtype", [tl.float32, tl.float64])
 def test_libentry_triton_dtype_constexpr_under_torch_compile(cache, compute_dtype):
-    # A Triton dtype keyword is part of the entry key, which Dynamo cannot guard.
-    kernel, scale_to = _scale_to_factory()
-    x = torch.randn(1000, device=flag_gems.device)
+    # The Triton dtype keyword lands in the entry key, which Dynamo guards once it traces run.
+    kernel, increment_rounding = _increment_rounding_factory()
+    x = torch.linspace(0.0, 1.0, 1000, device=flag_gems.device)
     if cache == "warm":
-        scale_to(x, compute_dtype=compute_dtype)
+        increment_rounding(x, compute_dtype)
 
-    out = torch.compile(scale_to)(x, compute_dtype=compute_dtype)
+    out = torch.compile(increment_rounding)(x, compute_dtype)
 
-    torch.testing.assert_close(out, scale_to(x, compute_dtype=compute_dtype))
-    for device_cache in kernel.kernel_cache:
-        assert all(entry[0] is not None for entry in device_cache.values())
+    torch.testing.assert_close(
+        out, increment_rounding(x, compute_dtype), rtol=0, atol=0
+    )
+    # float64 keeps x + 1 exact and float32 rounds it, so each dtype shows its own kernel.
+    other_dtype = tl.float64 if compute_dtype == tl.float32 else tl.float32
+    assert bool((out == 1).all()) == (compute_dtype == tl.float64)
+    out_other = increment_rounding(x, other_dtype)
+    assert bool((out_other == 1).all()) == (other_dtype == tl.float64)
+    entries = list(kernel.kernel_cache[torch_device_fn.current_device()].values())
+    assert len(entries) == 2
+    assert all(entry[0] is not None for entry in entries)
+    assert entries[0][0] is not entries[1][0]
 
 
 @requires_torch_compile
